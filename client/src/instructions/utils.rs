@@ -527,6 +527,40 @@ fn swap_compute(
 }
 
 
+/// Result of [`compute_swap`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SwapOut {
+    /// Amount calculated (output for base input, input for base output).
+    pub amount: u64,
+    /// sqrt price where the swap stopped.
+    pub sqrt_price_x64: u128,
+    /// Liquidity in range where the swap stopped.
+    pub liquidity: u128,
+    /// Current tick where the swap stopped.
+    pub tick: i32,
+    /// The swap stopped before reaching `sqrt_price_limit_x64` (and before the
+    /// amount was used up) because:
+    /// - more than 10 initialized ticks would be crossed (loop limit), or
+    /// - no initialized tick array is left in the swap direction (the pool's
+    ///   liquidity ends), or
+    /// - the next initialized tick array is not among `tick_arrays` (outside
+    ///   the fetched window).
+    ///
+    /// The other fields are the exact state at that point: `amount` is what a
+    /// swap to `sqrt_price_x64` gives. Callers building price levels should
+    /// keep this level and stop walking further in this direction.
+    pub ended: bool,
+}
+
+/// Simulates a swap over the given tick arrays.
+///
+/// Unlike the program's swap, reaching the 10-crossing loop limit, the end of
+/// the pool's liquidity, or the edge of the fetched tick arrays is not an
+/// error: the state reached is returned with `ended: true`.
+///
+/// If the tick array containing the current tick is not held (the current
+/// tick sits in a gap of uninitialized tick arrays), the swap starts from the
+/// first initialized tick array in the swap direction, as the program does.
 pub fn compute_swap(
     current_sqrt_price_x64: u128,
     current_liquidity: u128,
@@ -539,13 +573,15 @@ pub fn compute_swap(
     pool_state: &raydium_clmm::states::PoolState,
     tickarray_bitmap_extension: &raydium_clmm::states::TickArrayBitmapExtension,
     tick_arrays: &mut VecDeque<raydium_clmm::states::TickArrayState>,
-) -> Result<(u64, u128, u128, i32), &'static str> {
+) -> Result<SwapOut, &'static str> {
     if amount_specified == 0 {
         return Err("amountSpecified must not be 0");
     }
 
     let pool_tick_current = pool_state.tick_current;
     let pool_tick_spacing = pool_state.tick_spacing;
+    let tick_array_span = raydium_clmm::states::TICK_ARRAY_SIZE * i32::from(pool_tick_spacing);
+    let bitmap_extension = Some(*tickarray_bitmap_extension);
 
     let sqrt_price_limit_x64 = if sqrt_price_limit_x64 == 0 {
         if zero_for_one {
@@ -581,12 +617,61 @@ pub fn compute_swap(
         liquidity: current_liquidity,
     };
 
-    let mut current_valid_tick_array_start_index = current_vaild_tick_array_start_index;
-    let mut tick_array_index = tick_arrays
-        .iter()
-        .position(|tick_array| tick_array.start_tick_index == current_valid_tick_array_start_index)
-        .ok_or("tick array start tick index does not match")?;
+    // The swap stopped early with the state reached so far.
+    let ended = |state: &SwapState| SwapOut {
+        amount: state.amount_calculated,
+        sqrt_price_x64: state.sqrt_price_x64,
+        liquidity: state.liquidity,
+        tick: state.tick,
+        ended: true,
+    };
 
+    let find_array = |tick_arrays: &VecDeque<raydium_clmm::states::TickArrayState>, start: i32| {
+        tick_arrays
+            .iter()
+            .position(|tick_array| tick_array.start_tick_index == start)
+    };
+
+    let mut current_valid_tick_array_start_index = current_vaild_tick_array_start_index;
+    // Whether the current tick lies inside the tick array being walked. False
+    // only when the walk starts from an initialized array ahead of the current
+    // tick (see below): that array's first initialized tick is the next one.
+    let mut in_start_array = true;
+    let mut tick_array_index = match find_array(&*tick_arrays, current_valid_tick_array_start_index) {
+        Some(index) => index,
+        None => {
+            // The tick array holding the current tick is not held: the price
+            // sits in a gap of uninitialized tick arrays (e.g. a previous
+            // level ended there). Continue from the closest initialized tick
+            // array at or beyond it in the swap direction. The search starts
+            // from the neighbouring array on the other side, so that array
+            // itself is a candidate.
+            let search_from = if zero_for_one {
+                current_valid_tick_array_start_index + tick_array_span
+            } else {
+                current_valid_tick_array_start_index - tick_array_span
+            };
+            let first_start_index = pool_state
+                .next_initialized_tick_array_start_index(&bitmap_extension, search_from, zero_for_one)
+                .map_err(|_| "failed to get next tick array start index")?;
+            match first_start_index.and_then(|start| {
+                (start != current_valid_tick_array_start_index)
+                    .then(|| find_array(&*tick_arrays, start).map(|index| (start, index)))
+                    .flatten()
+            }) {
+                Some((start, index)) => {
+                    in_start_array = false;
+                    current_valid_tick_array_start_index = start;
+                    index
+                }
+                // No initialized tick array left in this direction (no
+                // liquidity), or the one needed is not held: nothing to swap.
+                None => return Ok(ended(&state)),
+            }
+        }
+    };
+
+    let mut at_window_edge = false;
     let mut loop_count = 0;
     while state.amount_specified_remaining != 0
         && state.sqrt_price_x64 != sqrt_price_limit_x64
@@ -594,7 +679,9 @@ pub fn compute_swap(
         && state.tick > tick_math::MIN_TICK
     {
         if loop_count > 10 {
-            return Err("loop_count limit");
+            // Crossing limit: the state so far is exact, the rest of the way
+            // to the price limit is not walked.
+            return Ok(ended(&state));
         }
 
         let mut step = StepComputations::default();
@@ -609,28 +696,58 @@ pub fn compute_swap(
             Box::new(raydium_clmm::states::TickState::default())
         };
 
+        if !next_initialized_tick.is_initialized() && !in_start_array {
+            // Started in an initialized tick array ahead of the current tick:
+            // its first initialized tick is the next one.
+            in_start_array = true;
+            let first_initialized_tick = *tick_arrays[tick_array_index]
+                .first_initialized_tick(zero_for_one)
+                .map_err(|_| "failed to get first initialized tick")?;
+            next_initialized_tick = Box::new(first_initialized_tick);
+        }
+
         if !next_initialized_tick.is_initialized() {
             let next_tick_array_start_index = pool_state
                 .next_initialized_tick_array_start_index(
-                    &Some(*tickarray_bitmap_extension),
+                    &bitmap_extension,
                     current_valid_tick_array_start_index,
                     zero_for_one,
                 )
                 .map_err(|_| "failed to get next tick array start index")?;
 
-            let next_tick_array_start_index =
-                next_tick_array_start_index.ok_or("tick array start tick index out of range limit")?;
+            let Some(next_tick_array_start_index) = next_tick_array_start_index else {
+                // No initialized tick array left in this direction: the pool's
+                // liquidity ends here. What was swapped so far is all there is.
+                return Ok(ended(&state));
+            };
 
-            current_valid_tick_array_start_index = next_tick_array_start_index;
-            tick_array_index = tick_arrays
-                .iter()
-                .position(|arr| arr.start_tick_index == next_tick_array_start_index)
-                .ok_or("tick array start tick index does not match")?;
-
-            let first_initialized_tick = *tick_arrays[tick_array_index]
-                .first_initialized_tick(zero_for_one)
-                .map_err(|_| "failed to get first initialized tick")?;
-            next_initialized_tick = Box::new(first_initialized_tick);
+            match find_array(&*tick_arrays, next_tick_array_start_index) {
+                Some(index) => {
+                    current_valid_tick_array_start_index = next_tick_array_start_index;
+                    tick_array_index = index;
+                    let first_initialized_tick = *tick_arrays[tick_array_index]
+                        .first_initialized_tick(zero_for_one)
+                        .map_err(|_| "failed to get first initialized tick")?;
+                    next_initialized_tick = Box::new(first_initialized_tick);
+                }
+                None => {
+                    // The next initialized tick array is not held (outside the
+                    // fetched window). No tick is initialized between here and
+                    // that array, so swap at the current liquidity up to its
+                    // edge, then stop. Going down, the edge is the array's top
+                    // (start + span, its ticks are below); going up, its start
+                    // (not crossed).
+                    next_initialized_tick = Box::new(raydium_clmm::states::TickState {
+                        tick: if zero_for_one {
+                            next_tick_array_start_index + tick_array_span
+                        } else {
+                            next_tick_array_start_index
+                        },
+                        ..Default::default()
+                    });
+                    at_window_edge = true;
+                }
+            }
         }
 
         step.tick_next = next_initialized_tick.tick;
@@ -709,13 +826,22 @@ pub fn compute_swap(
                 .map_err(|_| "failed to get tick at sqrt price")?;
         }
 
+        // Reached the edge of the held tick arrays before the price limit.
+        if at_window_edge
+            && state.sqrt_price_x64 == step.sqrt_price_next_x64
+            && state.sqrt_price_x64 != sqrt_price_limit_x64
+        {
+            return Ok(ended(&state));
+        }
+
         loop_count += 1;
     }
 
-    Ok((
-        state.amount_calculated,
-        state.sqrt_price_x64,
-        state.liquidity,
-        state.tick,
-    ))
+    Ok(SwapOut {
+        amount: state.amount_calculated,
+        sqrt_price_x64: state.sqrt_price_x64,
+        liquidity: state.liquidity,
+        tick: state.tick,
+        ended: false,
+    })
 }
