@@ -532,6 +532,10 @@ fn swap_compute(
 pub struct SwapOut {
     /// Amount calculated (output for base input, input for base output).
     pub amount: u64,
+    /// Curve input summed over every step. The swap fee is not included.
+    pub amount_in: u64,
+    /// Curve output summed over every step.
+    pub amount_out: u64,
     /// sqrt price where the swap stopped.
     pub sqrt_price_x64: u128,
     /// Liquidity in range where the swap stopped.
@@ -616,10 +620,14 @@ pub fn compute_swap(
         tick: pool_tick_current,
         liquidity: current_liquidity,
     };
+    let mut amount_in = 0u64;
+    let mut amount_out = 0u64;
 
     // The swap stopped early with the state reached so far.
-    let ended = |state: &SwapState| SwapOut {
+    let ended = |state: &SwapState, amount_in: u64, amount_out: u64| SwapOut {
         amount: state.amount_calculated,
+        amount_in,
+        amount_out,
         sqrt_price_x64: state.sqrt_price_x64,
         liquidity: state.liquidity,
         tick: state.tick,
@@ -666,7 +674,7 @@ pub fn compute_swap(
                 }
                 // No initialized tick array left in this direction (no
                 // liquidity), or the one needed is not held: nothing to swap.
-                None => return Ok(ended(&state)),
+                None => return Ok(ended(&state, amount_in, amount_out)),
             }
         }
     };
@@ -681,7 +689,7 @@ pub fn compute_swap(
         if loop_count > 10 {
             // Crossing limit: the state so far is exact, the rest of the way
             // to the price limit is not walked.
-            return Ok(ended(&state));
+            return Ok(ended(&state, amount_in, amount_out));
         }
 
         let mut step = StepComputations::default();
@@ -718,7 +726,7 @@ pub fn compute_swap(
             let Some(next_tick_array_start_index) = next_tick_array_start_index else {
                 // No initialized tick array left in this direction: the pool's
                 // liquidity ends here. What was swapped so far is all there is.
-                return Ok(ended(&state));
+                return Ok(ended(&state, amount_in, amount_out));
             };
 
             match find_array(&*tick_arrays, next_tick_array_start_index) {
@@ -785,6 +793,12 @@ pub fn compute_swap(
         step.amount_in = swap_step.amount_in;
         step.amount_out = swap_step.amount_out;
         step.fee_amount = swap_step.fee_amount;
+        amount_in = amount_in
+            .checked_add(step.amount_in)
+            .ok_or("amount_in overflow")?;
+        amount_out = amount_out
+            .checked_add(step.amount_out)
+            .ok_or("amount_out overflow")?;
 
         if is_base_input {
             state.amount_specified_remaining = state
@@ -831,7 +845,7 @@ pub fn compute_swap(
             && state.sqrt_price_x64 == step.sqrt_price_next_x64
             && state.sqrt_price_x64 != sqrt_price_limit_x64
         {
-            return Ok(ended(&state));
+            return Ok(ended(&state, amount_in, amount_out));
         }
 
         loop_count += 1;
@@ -839,6 +853,8 @@ pub fn compute_swap(
 
     Ok(SwapOut {
         amount: state.amount_calculated,
+        amount_in,
+        amount_out,
         sqrt_price_x64: state.sqrt_price_x64,
         liquidity: state.liquidity,
         tick: state.tick,
